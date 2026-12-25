@@ -1,15 +1,5 @@
-"""Hindi Multi-Character Voice, Emotion SFX & Auto-Ducking BGM Engine.
-
-- 100% Free Unlimited Hindi TTS via Edge-TTS (no API key needed)
-- 8 Character Voice Profiles using FFmpeg pitch/tempo/EQ DSP
-- Freesound API integration for real human SFX ([LAUGH], [CRY], [COUGH], [GASP]) and BGM
-- Clean built-in procedural fallback BGM if Freesound key is omitted
-- Automatic audio ducking (-18 dB BGM under dialogue)
-"""
-
 from __future__ import annotations
 
-import asyncio
 import logging
 import subprocess
 from pathlib import Path
@@ -18,19 +8,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import edge_tts
 import httpx
 import numpy as np
+from gtts import gTTS
 
 logger = logging.getLogger("vstories.voice")
 
-# 8 Distinct Hindi Character Profiles (Edge-TTS base + FFmpeg DSP)
 VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
-    "narrator": {"voice": "hi-IN-MadhurNeural", "rate": "-4%", "pitch": "+0Hz", "dsp": ""},
-    "raja": {"voice": "hi-IN-MadhurNeural", "rate": "-8%", "pitch": "-8Hz", "dsp": "bass=g=4"},
-    "budha": {"voice": "hi-IN-MadhurNeural", "rate": "-14%", "pitch": "-12Hz", "dsp": "lowpass=f=3200"},
-    "budhiya": {"voice": "hi-IN-SwaraNeural", "rate": "-12%", "pitch": "-10Hz", "dsp": "lowpass=f=3400"},
-    "aurat": {"voice": "hi-IN-SwaraNeural", "rate": "+0%", "pitch": "+2Hz", "dsp": ""},
-    "yuva": {"voice": "hi-IN-MadhurNeural", "rate": "+4%", "pitch": "+6Hz", "dsp": ""},
-    "baccha": {"voice": "hi-IN-SwaraNeural", "rate": "+10%", "pitch": "+18Hz", "dsp": "treble=g=3"},
-    "villain": {"voice": "hi-IN-MadhurNeural", "rate": "-6%", "pitch": "-16Hz", "dsp": "bass=g=6"},
+    "narrator": {"voice": "hi-IN-MadhurNeural", "rate": "-4%", "pitch": "+0Hz", "dsp": "", "gtts_pitch": 0.96},
+    "raja": {"voice": "hi-IN-MadhurNeural", "rate": "-8%", "pitch": "-8Hz", "dsp": "bass=g=4", "gtts_pitch": 0.84},
+    "budha": {"voice": "hi-IN-MadhurNeural", "rate": "-14%", "pitch": "-12Hz", "dsp": "lowpass=f=3200", "gtts_pitch": 0.80},
+    "budhiya": {"voice": "hi-IN-SwaraNeural", "rate": "-12%", "pitch": "-10Hz", "dsp": "lowpass=f=3400", "gtts_pitch": 0.90},
+    "aurat": {"voice": "hi-IN-SwaraNeural", "rate": "+0%", "pitch": "+2Hz", "dsp": "", "gtts_pitch": 1.08},
+    "yuva": {"voice": "hi-IN-MadhurNeural", "rate": "+4%", "pitch": "+6Hz", "dsp": "", "gtts_pitch": 0.92},
+    "baccha": {"voice": "hi-IN-SwaraNeural", "rate": "+10%", "pitch": "+18Hz", "dsp": "treble=g=3", "gtts_pitch": 1.24},
+    "villain": {"voice": "hi-IN-MadhurNeural", "rate": "-6%", "pitch": "-16Hz", "dsp": "bass=g=6", "gtts_pitch": 0.78},
 }
 
 SFX_QUERIES = {
@@ -76,7 +66,6 @@ def get_audio_duration(audio_path: Path) -> float:
 
 
 def extract_rms_envelope(wav_path: Path, fps: int = 24) -> List[float]:
-    """Extracts normalized per-frame speech loudness (0.0 to 1.0) for lip-sync visemes."""
     raw_pcm = wav_path.with_suffix(".pcm")
     _run_ffmpeg(["-i", str(wav_path), "-ac", "1", "-ar", "16000", "-f", "s16le", str(raw_pcm)])
     samples = np.fromfile(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -105,16 +94,30 @@ async def synthesize_dialogue_wav(
 ) -> Tuple[Path, float]:
     prof = VOICE_PROFILES.get(profile_name, VOICE_PROFILES["narrator"])
     tmp_mp3 = out_wav.with_suffix(".mp3")
+    clean_text = text.strip() or "..."
+    used_gtts = False
 
-    communicate = edge_tts.Communicate(
-        text=text.strip() or "...",
-        voice=prof["voice"],
-        rate=prof["rate"],
-        pitch=prof["pitch"],
-    )
-    await communicate.save(str(tmp_mp3))
+    # 1. Try Edge-TTS first (neural multi-voice)
+    try:
+        communicate = edge_tts.Communicate(
+            text=clean_text,
+            voice=prof["voice"],
+            rate=prof["rate"],
+            pitch=prof["pitch"],
+        )
+        await communicate.save(str(tmp_mp3))
+    except Exception as exc:
+        # 2. Automatic Failover to gTTS Hindi (100% free, zero-403)
+        logger.warning("Edge-TTS failed (%s), switching to gTTS Hindi backup", exc)
+        tts = gTTS(text=clean_text, lang="hi", slow=False)
+        tts.save(str(tmp_mp3))
+        used_gtts = True
 
     filters = ["acompressor=threshold=-18dB:ratio=3:attack=10:release=120", "loudnorm=I=-16:TP=-1.5"]
+    if used_gtts:
+        p = float(prof.get("gtts_pitch", 1.0))
+        inv_tempo = max(0.75, min(1.35, 1.0 / p))
+        filters.insert(0, f"asetrate=24000*{p:.2f},aresample=44100,atempo={inv_tempo:.2f}")
     if prof["dsp"]:
         filters.insert(0, prof["dsp"])
 
@@ -171,7 +174,6 @@ async def fetch_freesound_clip(
 
 
 def generate_soft_ambient_bgm(duration_sec: float, mood: str, out_wav: Path) -> Path:
-    """Zero-API fallback gentle drone/tanpura ambient bed so video always has warm sound."""
     freq_map = {
         "peaceful": (220.0, 330.0),
         "happy": (261.6, 392.0),
@@ -213,16 +215,14 @@ async def build_scene_audio(
     scene_dir: Path,
     cache_dir: Path,
 ) -> Dict[str, Any]:
-    """Generates dialogue track, lip-sync timeline, optional SFX, and auto-ducked BGM."""
     scene_dir.mkdir(parents=True, exist_ok=True)
     dialogues = scene.get("dialogues") or []
     freesound_key = (api_keys.get("freesound_key") or "").strip()
 
     segment_paths: List[Path] = []
     timeline: List[Dict[str, Any]] = []
-    current_t = 0.25  # brief breathing pause at scene start
+    current_t = 0.25
 
-    # Leading 0.25s silence
     lead_sil = scene_dir / "lead_sil.wav"
     _run_ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.25", str(lead_sil)])
     segment_paths.append(lead_sil)
@@ -236,7 +236,6 @@ async def build_scene_audio(
         dur = get_audio_duration(wav_path)
         rms = extract_rms_envelope(wav_path, fps=24)
 
-        # Optional Emotion SFX appended briefly if Freesound key available
         sfx_tag = line.get("sfx_tag", "none")
         if sfx_tag in SFX_QUERIES and freesound_key:
             sfx_file = cache_dir / f"sfx_{sfx_tag.strip('[]').lower()}.mp3"
@@ -274,13 +273,11 @@ async def build_scene_audio(
         )
         current_t += dur
 
-        # 0.3s natural pause between dialogues
         gap_sil = scene_dir / f"gap_{idx}.wav"
         _run_ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.30", str(gap_sil)])
         segment_paths.append(gap_sil)
         current_t += 0.30
 
-    # Concatenate voice segments
     concat_list = scene_dir / "concat.txt"
     concat_list.write_text("\n".join([f"file '{p.resolve()}'" for p in segment_paths]), encoding="utf-8")
     voice_track = scene_dir / "voice_full.wav"
@@ -288,7 +285,6 @@ async def build_scene_audio(
 
     total_dur = max(2.5, get_audio_duration(voice_track))
 
-    # Fetch or generate BGM and duck -18dB under dialogue
     mood = scene.get("mood", "peaceful")
     bgm_file: Optional[Path] = None
     if freesound_key and mood in MOOD_BGM_QUERIES:
