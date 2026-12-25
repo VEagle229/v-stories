@@ -1,0 +1,65 @@
+name: Build V Stories APK & Web
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-and-web:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout V Stories Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter Stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android & Web Scaffolding
+        working-directory: app
+        run: |
+          flutter create . --project-name v_stories --org com.vstories --platforms=android,web
+          # Ensure INTERNET permission is present in AndroidManifest.xml
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            sed -i 's/<manifest /<manifest /' "$MANIFEST"
+            sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>' "$MANIFEST"
+          fi
+          # Set clean display name "V Stories"
+          sed -i 's/android:label="[^"]*"/android:label="V Stories"/' "$MANIFEST"
+
+      - name: Install Dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build Release Android APK
+        working-directory: app
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/V-Stories.apk
+
+      - name: Build Laptop Web Version
+        working-directory: app
+        run: flutter build web --release
+
+      - name: Upload V-Stories.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: V-Stories-APK
+          path: app/build/app/outputs/flutter-apk/V-Stories.apk
+
+      - name: Upload Web Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: V-Stories-Web
+          path: app/build/web
